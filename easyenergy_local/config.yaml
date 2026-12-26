@@ -1,5 +1,5 @@
 name: easyEnergy Lokaal
-version: "1.0.2"
+version: "1.0.3"
 slug: easyenergy_local
 description: Haalt lokaal easyEnergy tarieven op en schrijft /config/www/easyenergy.json
 arch:
