@@ -1,0 +1,13 @@
+name: easyEnergy Lokaal
+version: "1.0.0"
+slug: easyenergy_local
+description: Haalt lokaal easyEnergy tarieven op en schrijft /config/www/easyenergy.json
+arch:
+  - aarch64
+  - amd64
+map:
+  - config:rw
+options:
+  interval_seconds: 900
+schema:
+  interval_seconds: int(60,86400)
