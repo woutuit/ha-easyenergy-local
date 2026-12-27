@@ -2,9 +2,22 @@ import asyncio
 import json
 from datetime import date, datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from easyenergy import EasyEnergy, ElectricityGranularity, VatOption
 
 OUT_FILE = Path("/config/www/easyenergy.json")
+LOCAL_TZ = ZoneInfo("Europe/Amsterdam")
+
+def _resolve_gas_hour(gas_rows: list[dict], now_utc: datetime) -> str:
+    if gas_rows:
+        past = [r for r in gas_rows if r.get("start") and r["start"] <= now_utc.isoformat()]
+        chosen = past[-1] if past else gas_rows[-1]
+        try:
+            dt = datetime.fromisoformat(chosen["start"]).astimezone(LOCAL_TZ)
+            return dt.strftime("%H:00")
+        except Exception:
+            pass
+    return now_utc.astimezone(LOCAL_TZ).strftime("%H:00")
 
 async def _fetch_gas_payload(client: EasyEnergy, today: date, now_utc: datetime) -> tuple[float | None, float | None, list[dict]]:
     gas_fn = getattr(client, "gas_prices", None)
@@ -62,12 +75,12 @@ async def main() -> None:
         for item in energy.intervals
     ]
 
-    now_hour = datetime.now().astimezone().replace(minute=0, second=0, microsecond=0)
+    now_hour = datetime.now(LOCAL_TZ).replace(minute=0, second=0, microsecond=0)
     current_interval = next(
         (
             item
             for item in energy.intervals
-            if item.starts_at.astimezone().replace(minute=0, second=0, microsecond=0)
+            if item.starts_at.astimezone(LOCAL_TZ).replace(minute=0, second=0, microsecond=0)
             == now_hour
         ),
         None,
@@ -96,6 +109,8 @@ async def main() -> None:
         gas_inv = existing.get("current_gas_invoice_price")
         gas_mkt = existing.get("current_gas_market_price")
 
+    gas_price_hour = _resolve_gas_hour(gas_rows, now_utc)
+
     payload = {
         "updated_at": now_utc.isoformat(),
         "current_invoice_price": round(current_invoice, 5),
@@ -103,11 +118,12 @@ async def main() -> None:
         "average_price": round(float(energy.average_price), 5),
         "min_price": round(float(energy.extreme_prices[0]), 5),
         "max_price": round(float(energy.extreme_prices[1]), 5),
-        "lowest_time": energy.lowest_price_time.astimezone().strftime("%H:%M"),
-        "highest_time": energy.highest_price_time.astimezone().strftime("%H:%M"),
+        "lowest_time": energy.lowest_price_time.astimezone(LOCAL_TZ).strftime("%H:%M"),
+        "highest_time": energy.highest_price_time.astimezone(LOCAL_TZ).strftime("%H:%M"),
         "prices_today": prices_today,
         "current_gas_invoice_price": gas_inv,
         "current_gas_market_price": gas_mkt,
+        "gas_price_hour": gas_price_hour,
         "gas_prices_today": gas_rows,
     }
 
