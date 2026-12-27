@@ -6,14 +6,53 @@ from easyenergy import EasyEnergy, ElectricityGranularity, VatOption
 
 OUT_FILE = Path("/config/www/easyenergy.json")
 
+async def _fetch_gas_payload(client: EasyEnergy, today: date, now_utc: datetime) -> tuple[float | None, float | None, list[dict]]:
+    gas_fn = getattr(client, "gas_prices", None)
+    if not callable(gas_fn):
+        return None, None, []
+    try:
+        gas = await gas_fn(today, today)
+    except Exception:
+        return None, None, []
+
+    intervals = getattr(gas, "intervals", None) or []
+    rows = []
+    for item in intervals:
+        starts_at = getattr(item, "starts_at", None)
+        val = getattr(item, "invoice_price", None)
+        if val is None:
+            val = getattr(item, "price_inc_vat", None)
+        if val is None:
+            val = getattr(item, "average_price", None)
+        if starts_at is not None and val is not None:
+            rows.append({
+                "start": starts_at.astimezone(timezone.utc).isoformat(),
+                "value": round(float(val), 5),
+            })
+
+    current = getattr(gas, "current_invoice_price", None)
+    if current is None and rows:
+        past = [r for r in rows if r["start"] <= now_utc.isoformat()]
+        current = (past[-1] if past else rows[-1])["value"]
+    market = getattr(gas, "current_market_price", None)
+    if market is None:
+        market = current
+    return (
+        round(float(current), 5) if current is not None else None,
+        round(float(market), 5) if market is not None else None,
+        rows,
+    )
+
 async def main() -> None:
     today = date.today()
+    now_utc = datetime.now(timezone.utc)
     async with EasyEnergy(vat=VatOption.INCLUDE) as client:
         energy = await client.energy_prices(
             today,
             today,
             granularity=ElectricityGranularity.HOUR,
         )
+        gas_inv, gas_mkt, gas_rows = await _fetch_gas_payload(client, today, now_utc)
 
     prices_today = [
         {
@@ -45,8 +84,20 @@ async def main() -> None:
         else float(energy.current_market_price)
     )
 
+    existing = {}
+    if OUT_FILE.is_file():
+        try:
+            existing = json.loads(OUT_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+
+    if not gas_rows and existing.get("gas_prices_today"):
+        gas_rows = existing["gas_prices_today"]
+        gas_inv = existing.get("current_gas_invoice_price")
+        gas_mkt = existing.get("current_gas_market_price")
+
     payload = {
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": now_utc.isoformat(),
         "current_invoice_price": round(current_invoice, 5),
         "current_market_price": round(current_market, 5),
         "average_price": round(float(energy.average_price), 5),
@@ -55,6 +106,9 @@ async def main() -> None:
         "lowest_time": energy.lowest_price_time.astimezone().strftime("%H:%M"),
         "highest_time": energy.highest_price_time.astimezone().strftime("%H:%M"),
         "prices_today": prices_today,
+        "current_gas_invoice_price": gas_inv,
+        "current_gas_market_price": gas_mkt,
+        "gas_prices_today": gas_rows,
     }
 
     OUT_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -64,114 +118,3 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
-import json, os, urllib.request
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
-
-TZ = ZoneInfo("Europe/Amsterdam")
-OUT = "/config/www/easyenergy.json" if os.path.isdir("/config/www") else "/homeassistant/www/easyenergy.json"
-
-def fetch_json(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-
-def main():
-    update_gas_in_output()
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    data = json.load(open(OUT, encoding="utf-8")) if os.path.isfile(OUT) else {}
-    gas_rows = fetch_gas()
-    now_iso = datetime.now(TZ).isoformat()
-    cur_gas = gas_rows[-1]["value"] if gas_rows else None
-    data.update({"updated_at": data.get("updated_at") or now_iso, "current_gas_invoice_price": cur_gas, "current_gas_market_price": cur_gas, "gas_prices_today": gas_rows})
-    tmp = OUT + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, indent=2)
-    os.replace(tmp, OUT)
-
-if __name__ == "__main__": main()
-
-import json
-import os
-import urllib.request
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
-
-TZ = ZoneInfo("Europe/Amsterdam")
-OUT = "/config/www/easyenergy.json" if os.path.isdir("/config/www") else "/homeassistant/www/easyenergy.json"
-
-def _get_json(url: str):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-def _extract_rows(payload):
-    rows = []
-    if isinstance(payload, dict):
-        for key in ("gas_prices", "gasPrices", "prices", "items", "data"):
-            if isinstance(payload.get(key), list):
-                payload = payload[key]
-                break
-    if not isinstance(payload, list):
-        return rows
-    for item in payload:
-        if not isinstance(item, dict):
-            continue
-        start = item.get("start") or item.get("timestampFrom") or item.get("TimestampFrom") or item.get("from")
-        val = None
-        for k in ("price", "value", "tariffUsage", "TariffUsage", "average_price", "averagePrice", "marketPrice", "MarketPrice"):
-            if isinstance(item.get(k), dict):
-                val = item[k].get("total") or item[k].get("value") or item[k].get("price")
-                if val is not None:
-                    break
-            elif item.get(k) is not None:
-                val = item.get(k)
-                break
-        if start is not None and val is not None:
-            try:
-                rows.append({"start": str(start), "value": float(val)})
-            except (TypeError, ValueError):
-                pass
-    rows.sort(key=lambda r: r["start"])
-    return rows
-
-def fetch_gas_prices():
-    now_utc = datetime.now(timezone.utc)
-    start_s = (now_utc - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    end_s = (now_utc + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    candidates = [
-        f"https://mijn.easyenergy.com/nl/api/tariff/getGasTariffs?start={start_s}&end={end_s}&inclVat=true",
-        f"https://mijn.easyenergy.com/nl/api/tariff/getGasTariffs?start={start_s}&end={end_s}&inclVat=false",
-        f"https://api.easyenergy.com/v1/gas?start={start_s}&end={end_s}",
-        f"https://mijn.easyenergy.com/nl/api/gas?start={start_s}&end={end_s}",
-    ]
-    for url in candidates:
-        try:
-            rows = _extract_rows(_get_json(url))
-            if rows:
-                return rows
-        except Exception:
-            continue
-    return []
-
-def update_gas_in_output():
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    data = {}
-    if os.path.isfile(OUT):
-        with open(OUT, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    gas_rows = fetch_gas_prices()
-    now_iso = datetime.now(TZ).isoformat()
-    now_utc_iso = datetime.now(timezone.utc).isoformat()
-    past_or_now = [r for r in gas_rows if r["start"] <= now_utc_iso]
-    current_gas = (past_or_now[-1]["value"] if past_or_now else gas_rows[-1]["value"]) if gas_rows else None
-    data["updated_at"] = now_iso
-    data["current_gas_invoice_price"] = current_gas
-    data["current_gas_market_price"] = current_gas
-    data["gas_prices_today"] = gas_rows
-    tmp = OUT + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, OUT)
