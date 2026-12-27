@@ -64,3 +64,47 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
+import json, os, urllib.request
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Europe/Amsterdam")
+OUT = "/config/www/easyenergy.json" if os.path.isdir("/config/www") else "/homeassistant/www/easyenergy.json"
+
+def fetch_json(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+def fetch_gas():
+    now_utc = datetime.now(timezone.utc)
+    s = (now_utc - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    e = (now_utc + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    for url in (
+        f"https://mijn.easyenergy.com/nl/api/tariff/getGasTariffs?start={s}&end={e}&inclVat=true",
+        f"https://mijn.easyenergy.com/nl/api/tariff/getGasTariffs?start={s}&end={e}&inclVat=false",
+    ):
+        try:
+            data = fetch_json(url)
+            if isinstance(data, list) and data:
+                rows = [{"start": i.get("TimestampFrom") or i.get("start"), "value": float(i.get("TariffUsage") if i.get("TariffUsage") is not None else i.get("Price"))} for i in data if (i.get("TariffUsage") is not None or i.get("Price") is not None)]
+                rows.sort(key=lambda x: x["start"])
+                return rows
+        except Exception:
+            pass
+    return []
+
+def main():
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    data = json.load(open(OUT, encoding="utf-8")) if os.path.isfile(OUT) else {}
+    gas_rows = fetch_gas()
+    now_iso = datetime.now(TZ).isoformat()
+    cur_gas = gas_rows[-1]["value"] if gas_rows else None
+    data.update({"updated_at": data.get("updated_at") or now_iso, "current_gas_invoice_price": cur_gas, "current_gas_market_price": cur_gas, "gas_prices_today": gas_rows})
+    tmp = OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, indent=2)
+    os.replace(tmp, OUT)
+
+if __name__ == "__main__": main()
