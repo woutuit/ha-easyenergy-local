@@ -78,25 +78,9 @@ def fetch_json(url):
     with urllib.request.urlopen(req, timeout=15) as r:
         return json.loads(r.read().decode("utf-8"))
 
-def fetch_gas():
-    now_utc = datetime.now(timezone.utc)
-    s = (now_utc - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    e = (now_utc + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    for url in (
-        f"https://mijn.easyenergy.com/nl/api/tariff/getGasTariffs?start={s}&end={e}&inclVat=true",
-        f"https://mijn.easyenergy.com/nl/api/tariff/getGasTariffs?start={s}&end={e}&inclVat=false",
-    ):
-        try:
-            data = fetch_json(url)
-            if isinstance(data, list) and data:
-                rows = [{"start": i.get("TimestampFrom") or i.get("start"), "value": float(i.get("TariffUsage") if i.get("TariffUsage") is not None else i.get("Price"))} for i in data if (i.get("TariffUsage") is not None or i.get("Price") is not None)]
-                rows.sort(key=lambda x: x["start"])
-                return rows
-        except Exception:
-            pass
-    return []
 
 def main():
+    update_gas_in_output()
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     data = json.load(open(OUT, encoding="utf-8")) if os.path.isfile(OUT) else {}
     gas_rows = fetch_gas()
@@ -108,3 +92,86 @@ def main():
     os.replace(tmp, OUT)
 
 if __name__ == "__main__": main()
+
+import json
+import os
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Europe/Amsterdam")
+OUT = "/config/www/easyenergy.json" if os.path.isdir("/config/www") else "/homeassistant/www/easyenergy.json"
+
+def _get_json(url: str):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def _extract_rows(payload):
+    rows = []
+    if isinstance(payload, dict):
+        for key in ("gas_prices", "gasPrices", "prices", "items", "data"):
+            if isinstance(payload.get(key), list):
+                payload = payload[key]
+                break
+    if not isinstance(payload, list):
+        return rows
+    for item in payload:
+        if not isinstance(item, dict):
+            continue
+        start = item.get("start") or item.get("timestampFrom") or item.get("TimestampFrom") or item.get("from")
+        val = None
+        for k in ("price", "value", "tariffUsage", "TariffUsage", "average_price", "averagePrice", "marketPrice", "MarketPrice"):
+            if isinstance(item.get(k), dict):
+                val = item[k].get("total") or item[k].get("value") or item[k].get("price")
+                if val is not None:
+                    break
+            elif item.get(k) is not None:
+                val = item.get(k)
+                break
+        if start is not None and val is not None:
+            try:
+                rows.append({"start": str(start), "value": float(val)})
+            except (TypeError, ValueError):
+                pass
+    rows.sort(key=lambda r: r["start"])
+    return rows
+
+def fetch_gas_prices():
+    now_utc = datetime.now(timezone.utc)
+    start_s = (now_utc - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    end_s = (now_utc + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    candidates = [
+        f"https://mijn.easyenergy.com/nl/api/tariff/getGasTariffs?start={start_s}&end={end_s}&inclVat=true",
+        f"https://mijn.easyenergy.com/nl/api/tariff/getGasTariffs?start={start_s}&end={end_s}&inclVat=false",
+        f"https://api.easyenergy.com/v1/gas?start={start_s}&end={end_s}",
+        f"https://mijn.easyenergy.com/nl/api/gas?start={start_s}&end={end_s}",
+    ]
+    for url in candidates:
+        try:
+            rows = _extract_rows(_get_json(url))
+            if rows:
+                return rows
+        except Exception:
+            continue
+    return []
+
+def update_gas_in_output():
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    data = {}
+    if os.path.isfile(OUT):
+        with open(OUT, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    gas_rows = fetch_gas_prices()
+    now_iso = datetime.now(TZ).isoformat()
+    now_utc_iso = datetime.now(timezone.utc).isoformat()
+    past_or_now = [r for r in gas_rows if r["start"] <= now_utc_iso]
+    current_gas = (past_or_now[-1]["value"] if past_or_now else gas_rows[-1]["value"]) if gas_rows else None
+    data["updated_at"] = now_iso
+    data["current_gas_invoice_price"] = current_gas
+    data["current_gas_market_price"] = current_gas
+    data["gas_prices_today"] = gas_rows
+    tmp = OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, OUT)
